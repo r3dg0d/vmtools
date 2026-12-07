@@ -20,6 +20,12 @@ Downloads stage as `*.iso.part` until complete. Advertised response lengths and
 resume ranges are checked before the file is promoted. Incomplete transfers retain
 the staging file for retry and exit with download error code `4`.
 
+Each destination has a zero-byte `*.iso.part.lock` coordination file.
+An overlapping download to that destination exits before contacting the
+server. Downloads to other filenames can proceed. When the original
+process exits, retry normally. The kernel releases the lock on exit, and
+the empty lock file stays in place for the next transfer.
+
 A new partial download records the server's strong ETag and hashed requested/final
 URLs in a private `*.iso.part.json` sidecar. A retry sends `Range` and `If-Range`
 only when this metadata matches the requested source, or when a supplied SHA-256

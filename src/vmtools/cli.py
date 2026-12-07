@@ -7,16 +7,19 @@ Does not replace iosvm/macosvm; those stay on apple-vm-tools.
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import subprocess
 import sys
 from collections.abc import Sequence
+from dataclasses import asdict
+from pathlib import Path
 
-from . import __version__
+from . import __version__, libvirt
 from .app import Parser, add_global_flags, apply_global_flags, topic
 from .app import main as app_main
 from .menu import menu
-from .ui import EXIT_OK, OUT, STYLE, Fail
+from .ui import EXIT_OK, EXIT_STATE, OUT, STYLE, Fail
 
 SIBLINGS = (
     ("windowsvm", "Windows Construct (QEMU/KVM/libvirt)"),
@@ -58,6 +61,87 @@ def build_parser() -> argparse.ArgumentParser:
     add("doctor", "run windowsvm/linuxvm/androidvm doctor (read-only)", cmd_doctor)
     add("list", "list VMs across windowsvm/linuxvm/androidvm", cmd_list)
     add("status", "short suite status", cmd_status)
+    sp = add("inventory", "read-only libvirt domain inventory (JSON)", cmd_inventory)
+    sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON (the default)")
+
+    sp = add("plan", "validate a local VM template and dry-run file preflight", cmd_plan)
+    sp.add_argument("template", type=Path)
+    sp.add_argument("--save-template", type=Path, help="atomically save a normalized template to a new JSON file")
+    sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON (the default)")
+
+    sp = add("fingerprint-template", "report settings and a local ISO SHA-256 as portable JSON", cmd_fingerprint_template)
+    sp.add_argument("template", type=Path)
+    sp = add("verify-template", "compare a template and its local ISO against an unsigned fingerprint", cmd_verify_template)
+    sp.add_argument("template", type=Path)
+    sp.add_argument("fingerprint", type=Path)
+
+    sp = add("rebind-template", "recreate a portable template beside a verified recovered ISO", cmd_rebind_template)
+    sp.add_argument("fingerprint", type=Path, help="separately trusted template fingerprint")
+    sp.add_argument("destination", type=Path, help="new template JSON in the same directory as the ISO")
+    sp.add_argument("--iso", required=True, help="recovered ISO basename (no path) beside the destination")
+
+    sp = add("inspect-disk-chain", "read local QCOW2 backing headers without opening a VM", cmd_inspect_disk_chain)
+    sp.add_argument("root", type=Path, help="local directory containing every chain layer")
+    sp.add_argument("image", help="top QCOW2 filename relative to the root or a local absolute path inside it")
+    sp.add_argument("--template", type=Path, help="require all layers to exactly match this local template's disk_gib")
+
+    for command, help_text, handler in (
+        ("fingerprint-disk-chain", "record unsigned SHA-256 fingerprints of a stopped local QCOW2 chain", cmd_fingerprint_disk_chain),
+        ("verify-disk-chain", "compare a stopped local QCOW2 chain to an expected fingerprint", cmd_verify_disk_chain),
+    ):
+        sp = add(command, help_text, handler)
+        sp.add_argument("root", type=Path, help="local directory containing every chain layer")
+        sp.add_argument("image", help="top QCOW2 filename within the root")
+        if command == "verify-disk-chain":
+            sp.add_argument("fingerprint", type=Path, help="separately trusted disk-chain fingerprint")
+
+    sp = add("stage-disk-chain", "stage a verified relative-backed QCOW2 chain in a new local directory", cmd_stage_disk_chain)
+    sp.add_argument("root", type=Path)
+    sp.add_argument("image")
+    sp.add_argument("fingerprint", type=Path, help="separately trusted chain fingerprint")
+    sp.add_argument("destination", type=Path, help="new directory outside the source chain root")
+
+    sp = add("verify-raw", "verify local raw backup SHA-256 and exact template disk capacity", cmd_verify_raw)
+    sp.add_argument("source")
+    sp.add_argument("--sha256", required=True, help="expected source SHA-256 from a separately trusted copy or record")
+    sp.add_argument("--template", required=True, type=Path, help="template whose disk_gib must exactly match the source")
+
+    sp = add("stage-raw", "stage a verified flat backup as a new local raw image", cmd_stage_raw)
+    sp.add_argument("source")
+    sp.add_argument("destination")
+    sp.add_argument("--sha256", required=True, help="expected source SHA-256 from a separately trusted copy or record")
+
+    sp.add_argument("--template", type=Path, help="require the source to exactly match this template's disk_gib")
+
+    sp = add("fingerprint-ovmf", "record exact local OVMF CODE and VARS bytes without booting", cmd_fingerprint_ovmf)
+    sp.add_argument("code", type=Path)
+    sp.add_argument("variables", type=Path)
+    sp = add("stage-ovmf-vars", "make a new private VARS copy after verifying exact CODE and VARS bytes", cmd_stage_ovmf_vars)
+    sp.add_argument("code", type=Path)
+    sp.add_argument("variables", type=Path)
+    sp.add_argument("fingerprint", type=Path, help="separately trusted OVMF pair fingerprint")
+    sp.add_argument("destination", type=Path, help="new private .fd file")
+
+    sp = add("restore-plan", "check stopped offline disk, template/media and optional OVMF in one dry-run", cmd_restore_plan)
+    sp.add_argument("template", type=Path)
+    sp.add_argument("template_fingerprint", type=Path)
+    sp.add_argument("root", type=Path)
+    sp.add_argument("image")
+    sp.add_argument("disk_fingerprint", type=Path)
+    sp.add_argument("--ovmf", type=Path, nargs=3, metavar=("CODE", "VARS", "FINGERPRINT"))
+    sp.add_argument("--save-report", type=Path, help="publish a new redacted JSON report only when all checks pass")
+
+    sp = add("stage-restore-set", "publish a complete verified offline restore set in a new private directory", cmd_stage_restore_set)
+    sp.add_argument("template", type=Path)
+    sp.add_argument("template_fingerprint", type=Path)
+    sp.add_argument("root", type=Path)
+    sp.add_argument("image")
+    sp.add_argument("disk_fingerprint", type=Path)
+    sp.add_argument("destination", type=Path)
+    sp.add_argument("--ovmf", type=Path, nargs=3, metavar=("CODE", "VARS", "FINGERPRINT"))
+
+    sp = add("test-apply", "rehearse a template definition and rollback on the in-memory test driver only", cmd_test_apply)
+    sp.add_argument("template", type=Path)
 
     for name, label in SIBLINGS:
         sp = add(name, f"dispatch to {name} (pass remaining args)", cmd_dispatch)
@@ -157,6 +241,139 @@ def cmd_status(args) -> int:
         path = shutil.which(tool) or "(missing)"
         OUT.say(f"  {tool:<24} {label}")
         OUT.note(path)
+    return EXIT_OK
+
+
+def cmd_inventory(args) -> int:
+    domains = libvirt.list_domains(strict=True, timeout=6)
+    print(json.dumps({"schema": 1, "domains": [asdict(domain) for domain in domains]}))
+    return EXIT_OK
+
+
+def cmd_plan(args) -> int:
+    from .templates import build_plan, load_template, save_template
+
+    template = load_template(args.template)
+    plan = build_plan(template)
+    if args.save_template is not None:
+        destination = args.save_template.resolve()
+        reserved = {Path(plan["storage"][key]).resolve() for key in ("disk_path", "metadata_path")}
+        if destination in reserved:
+            raise Fail("cannot save a template at a planned guest output path", EXIT_STATE)
+        save_template(args.save_template, template)
+        plan["saved_template"] = str(args.save_template.absolute())
+    OUT.emit_json(plan)
+    return EXIT_OK
+
+
+def cmd_fingerprint_template(args) -> int:
+    from .template_fingerprint import fingerprint_template
+    from .templates import load_template
+
+    OUT.emit_json(fingerprint_template(load_template(args.template)))
+    return EXIT_OK
+
+
+def cmd_verify_template(args) -> int:
+    from .template_fingerprint import compare_fingerprints, fingerprint_template, load_fingerprint
+    from .templates import load_template
+
+    expected = load_fingerprint(args.fingerprint)
+    current = fingerprint_template(load_template(args.template))
+    report = compare_fingerprints(expected, current)
+    OUT.emit_json(report)
+    return EXIT_OK if report["matches"] else EXIT_STATE
+
+
+def cmd_rebind_template(args) -> int:
+    from .template_rebind import rebind_template
+
+    OUT.emit_json(rebind_template(args.fingerprint, args.destination, args.iso))
+    return EXIT_OK
+
+
+def cmd_inspect_disk_chain(args) -> int:
+    from .disk_chain import inspect_disk_chain
+
+    OUT.emit_json(inspect_disk_chain(args.root, args.image, args.template))
+    return EXIT_OK
+
+
+def cmd_fingerprint_disk_chain(args) -> int:
+    from .disk_fingerprint import fingerprint_disk_chain
+
+    OUT.emit_json(fingerprint_disk_chain(args.root, args.image))
+    return EXIT_OK
+
+
+def cmd_verify_disk_chain(args) -> int:
+    from .disk_fingerprint import fingerprint_disk_chain, load_disk_fingerprint, verify_disk_fingerprint
+
+    expected = load_disk_fingerprint(args.fingerprint)
+    result = verify_disk_fingerprint(expected, fingerprint_disk_chain(args.root, args.image))
+    OUT.emit_json(result)
+    return EXIT_OK if result["matches"] else EXIT_STATE
+
+
+def cmd_stage_disk_chain(args) -> int:
+    from .disk_stage import stage_disk_chain
+
+    OUT.emit_json(stage_disk_chain(args.root, args.image, args.fingerprint, args.destination))
+    return EXIT_OK
+
+
+def cmd_verify_raw(args) -> int:
+    from .raw_stage import verify_raw
+
+    OUT.emit_json(verify_raw(args.source, args.sha256, args.template))
+    return EXIT_OK
+
+
+def cmd_stage_raw(args) -> int:
+    from .raw_stage import stage_raw
+
+    OUT.emit_json(stage_raw(args.source, args.destination, args.sha256, args.template))
+    return EXIT_OK
+
+
+def cmd_fingerprint_ovmf(args) -> int:
+    from .ovmf_backup import fingerprint_ovmf
+
+    OUT.emit_json(fingerprint_ovmf(args.code, args.variables))
+    return EXIT_OK
+
+
+def cmd_stage_ovmf_vars(args) -> int:
+    from .ovmf_backup import stage_ovmf_vars
+
+    OUT.emit_json(stage_ovmf_vars(args.code, args.variables, args.fingerprint, args.destination))
+    return EXIT_OK
+
+
+def cmd_restore_plan(args) -> int:
+    from .restore_plan import restore_plan, save_restore_report
+
+    report = restore_plan(args.template, args.template_fingerprint, args.root, args.image,
+                          args.disk_fingerprint, args.ovmf)
+    if report["ready"] and args.save_report is not None:
+        save_restore_report(args.save_report, report)
+    OUT.emit_json(report)
+    return EXIT_OK if report["ready"] else EXIT_STATE
+
+
+def cmd_stage_restore_set(args) -> int:
+    from .restore_set import stage_restore_set
+
+    OUT.emit_json(stage_restore_set(args.template, args.template_fingerprint, args.root, args.image,
+                                    args.disk_fingerprint, args.destination, args.ovmf))
+    return EXIT_OK
+
+
+def cmd_test_apply(args) -> int:
+    from .rehearsal import rehearse_template
+    from .templates import load_template
+
+    OUT.emit_json(rehearse_template(load_template(args.template)))
     return EXIT_OK
 
 

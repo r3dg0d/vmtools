@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import hashlib
 import http.client
 import json
 import math
+import os
 import re
 import ssl
+import stat
 import tempfile
 import time
 import urllib.error
@@ -147,16 +151,47 @@ def download(
         )
 
     dest.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = dest.with_name(dest.name + ".part.lock")
+    try:
+        lock = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as exc:
+        # An already usable cache can live on a read-only filesystem.
+        if exc.errno in (errno.EACCES, errno.EROFS) and _cached(dest, expected_sha256):
+            return dest
+        raise Fail("could not open the local download lock", EXIT_DOWNLOAD) from exc
+    try:
+        if not stat.S_ISREG(os.fstat(lock).st_mode):
+            raise Fail("download lock must be a regular file", EXIT_DOWNLOAD)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Fail("another download is already using this destination; retry after it exits", EXIT_DOWNLOAD) from exc
+        except OSError as exc:
+            raise Fail("could not acquire the local download lock", EXIT_DOWNLOAD) from exc
+        return _download_locked(url, dest, expected_sha256, label, progress)
+    finally:
+        # Keep the same inode for subsequent callers. The kernel releases the
+        # lock when the last descriptor closes, including after process exit.
+        os.close(lock)
+
+
+def _cached(dest: Path, expected_sha256: str | None) -> bool:
+    if dest.is_file() and expected_sha256 and verify_sha256(dest, expected_sha256):
+        OUT.ok(f"cached and verified: {dest}")
+        return True
+    if dest.is_file() and not expected_sha256:
+        OUT.ok(f"using cached file: {dest}")
+        return True
+    return False
+
+
+def _download_locked(url: str, dest: Path, expected_sha256: str | None,
+                     label: str | None, progress: bool) -> Path:
+    if _cached(dest, expected_sha256):
+        return dest
     part = dest.with_name(dest.name + ".part")
     metadata = part.with_name(part.name + ".json")
     label = label or dest.name
-
-    if dest.is_file() and expected_sha256 and verify_sha256(dest, expected_sha256):
-        OUT.ok(f"cached and verified: {dest}")
-        return dest
-    if dest.is_file() and not expected_sha256:
-        OUT.ok(f"using cached file: {dest}")
-        return dest
 
     existing = part.stat().st_size if part.is_file() else 0
     state = _resume_state(metadata, url) if existing else None

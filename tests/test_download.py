@@ -1,8 +1,12 @@
 """Downloads must not publish incomplete or unverified images."""
 
+import errno
 import hashlib
 import io
+import os
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
@@ -56,6 +60,83 @@ def test_resume_valid_range(tmp_path, monkeypatch):
     assert download("https://example.org/image.iso", dest, expected_sha256=hashlib.sha256(b"abcdef").hexdigest(), progress=False) == dest
     assert dest.read_bytes() == b"abcdef"
     assert requests[0].get_header("Range") == "bytes=3-"
+
+
+def test_concurrent_download_leaves_the_active_resume_state_alone(tmp_path, monkeypatch):
+    dest = tmp_path / "image.iso"
+    other = tmp_path / "another.iso"
+    started, release = Event(), Event()
+    source = "https://example.org/image.iso"
+    sha = hashlib.sha256(b"abcdef").hexdigest()
+
+    class PausedResponse(Response):
+        def read(self, count=-1):
+            if not started.is_set():
+                started.set()
+                assert release.wait(5)
+            return super().read(count)
+
+    requests = serve(
+        monkeypatch,
+        PausedResponse(b"abc", headers={"Content-Length": "6", "ETag": '"fixture"'}),
+        Response(b"other", headers={"Content-Length": "5"}),
+        Response(b"def", status=206, headers={
+            "Content-Length": "3", "Content-Range": "bytes 3-5/6", "ETag": '"fixture"',
+        }),
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(download, source, dest, expected_sha256=sha, progress=False)
+        try:
+            assert started.wait(5)
+            with pytest.raises(Fail, match="another download is already using this destination") as exc:
+                download(source, dest, expected_sha256=sha, progress=False)
+            assert exc.value.code == EXIT_DOWNLOAD
+            assert len(requests) == 1
+            assert not dest.exists()
+            assert download("https://example.org/another.iso", other, progress=False) == other
+            assert other.read_bytes() == b"other"
+        finally:
+            release.set()
+        with pytest.raises(Fail, match="download incomplete"):
+            first.result(timeout=5)
+    assert download(source, dest, expected_sha256=sha, progress=False) == dest
+    assert requests[-1].get_header("Range") == "bytes=3-"
+    assert requests[-1].get_header("If-range") == '"fixture"'
+    assert dest.read_bytes() == b"abcdef"
+
+
+def test_download_refuses_a_symlink_lock_before_contacting_transport(tmp_path, monkeypatch):
+    dest = tmp_path / "image.iso"
+    existing = tmp_path / "keep"
+    existing.write_bytes(b"keep")
+    dest.with_suffix(".iso.part.lock").symlink_to(existing)
+    requests = serve(monkeypatch)
+    with pytest.raises(Fail, match="download lock") as exc:
+        download("https://example.org/image.iso", dest, progress=False)
+    assert exc.value.code == EXIT_DOWNLOAD
+    assert not requests
+    assert existing.read_bytes() == b"keep"
+    assert not dest.exists()
+
+
+def test_read_only_destination_can_use_its_verified_cache(tmp_path, monkeypatch):
+    dest = tmp_path / "image.iso"
+    dest.write_bytes(b"known image")
+    sha = hashlib.sha256(dest.read_bytes()).hexdigest()
+    requests = serve(monkeypatch)
+    real_open = os.open
+
+    def read_only(path, flags, *args, **kwargs):
+        if path == dest.with_suffix(".iso.part.lock"):
+            raise OSError(errno.EROFS, "read-only filesystem")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr("vmtools.download.os.open", read_only)
+    assert download("https://example.org/image.iso", dest, expected_sha256=sha, progress=False) == dest
+    with pytest.raises(Fail, match="download lock"):
+        download("https://example.org/image.iso", dest, expected_sha256="0" * 64, progress=False)
+    assert not requests
+    assert dest.read_bytes() == b"known image"
 
 
 @pytest.mark.parametrize("content_range", [None, "bytes 0-2/6", "bytes 3-5/5", "garbage"])

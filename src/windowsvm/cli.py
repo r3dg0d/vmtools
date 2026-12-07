@@ -13,7 +13,7 @@ from vmtools.config import validate_name
 from vmtools.doctor import doctor_libvirt
 from vmtools.layout import LAYOUT, config, ensure
 from vmtools.menu import confirm, menu, prompt
-from vmtools.ui import EXIT_CHECKSUM, EXIT_OK, EXIT_USAGE, OUT, Fail
+from vmtools.ui import EXIT_CHECKSUM, EXIT_OK, EXIT_PREREQ, EXIT_USAGE, OUT, Fail
 
 from . import __version__
 from .catalog import catalog
@@ -71,6 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("snapshot", "create a snapshot", cmd_snapshot)
     sp.add_argument("name")
     sp.add_argument("snapshot")
+    lv.add_snapshot_options(sp)
     sp = add("snapshots", "list snapshots", cmd_snapshots)
     sp.add_argument("name")
     sp = add("restore", "restore a snapshot", cmd_restore)
@@ -247,14 +248,16 @@ def cmd_console(args) -> int:
 
 
 def cmd_snapshot(args) -> int:
-    lv.snapshot_create(validate_name(args.name), args.snapshot)
+    lv.snapshot_create(
+        validate_name(args.name), args.snapshot, args.description, disk_only=args.disk_only, quiesce=args.quiesce
+    )
     return EXIT_OK
 
 
 def cmd_snapshots(args) -> int:
     rows = lv.snapshot_list(validate_name(args.name))
     if args.json:
-        OUT.say(json.dumps(rows, indent=2))
+        OUT.emit_json(rows)
         return EXIT_OK
     OUT.say(f"{'NAME':<24} {'CREATED':<28} STATE")
     for r in rows:
@@ -359,10 +362,10 @@ def cmd_net_lab(args) -> int:
 
 
 def cmd_doctor(args) -> int:
-    rows, blocking = doctor_libvirt(json_mode=False)
+    rows, blocking = doctor_libvirt(json_mode=args.json)
     if args.json:
-        OUT.say(json.dumps(rows, indent=2))
-    return 3 if blocking else EXIT_OK
+        OUT.emit_json(rows)
+    return EXIT_PREREQ if blocking else EXIT_OK
 
 
 def cmd_config(args) -> int:
