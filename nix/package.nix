@@ -18,6 +18,23 @@ python3Packages.buildPythonApplication {
   doCheck = false;
   pythonImportsCheck = [ "vmtools" "windowsvm" "linuxvm" "androidvm" "iosvm" "macosvm" ];
   postInstall = ''
+    # The wheel installs shared data into this prefix. Fail the package build
+    # if either widget entry point or its companion files were omitted.
+    inirWidget="$out/share/vmtools/widgets/inir/vmtools-preflight"
+    for file in widget.json qmldir PreflightCard.qml PreflightWidget.qml; do
+      test -s "$inirWidget/$file" || {
+        echo "Missing VMTools iNiR widget file: $file" >&2
+        exit 1
+      }
+    done
+    quickshellWidget="$out/share/vmtools/widgets/quickshell"
+    for file in shell.qml preflight.qml; do
+      test -s "$quickshellWidget/$file" || {
+        echo "Missing VMTools Quickshell widget file: $file" >&2
+        exit 1
+      }
+    done
+
     mkdir -p $out/share/doc/vmtools $out/share/applications
     if [ -d docs ]; then cp -R docs/. $out/share/doc/vmtools/; fi
     if [ -f README.md ]; then install -Dm644 README.md $out/share/doc/vmtools/README.md; fi

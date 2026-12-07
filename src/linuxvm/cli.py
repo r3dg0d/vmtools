@@ -13,7 +13,7 @@ from vmtools.config import validate_name
 from vmtools.doctor import doctor_libvirt
 from vmtools.layout import LAYOUT, config, ensure
 from vmtools.menu import confirm, menu, prompt
-from vmtools.ui import EXIT_CHECKSUM, EXIT_OK, OUT, Fail
+from vmtools.ui import EXIT_CHECKSUM, EXIT_OK, EXIT_PREREQ, OUT, Fail
 
 from . import __version__
 from .create import interactive_create
@@ -76,6 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("snapshot", "create snapshot", cmd_snapshot)
     sp.add_argument("name"); sp.add_argument("snapshot")
+    lv.add_snapshot_options(sp)
     sp = add("snapshots", "list snapshots", cmd_snapshots)
     sp.add_argument("name")
     sp = add("restore", "restore snapshot", cmd_restore)
@@ -184,13 +185,17 @@ def cmd_console(args):
 
 
 def cmd_snapshot(args):
-    lv.snapshot_create(validate_name(args.name), args.snapshot); return EXIT_OK
+    lv.snapshot_create(
+        validate_name(args.name), args.snapshot, args.description, disk_only=args.disk_only, quiesce=args.quiesce
+    )
+    return EXIT_OK
 
 
 def cmd_snapshots(args):
     rows = lv.snapshot_list(validate_name(args.name))
     if args.json:
-        OUT.say(json.dumps(rows, indent=2)); return EXIT_OK
+        OUT.emit_json(rows)
+        return EXIT_OK
     for r in rows:
         OUT.say(f"{r['name']:<24} {r['created']:<28} {r['state']}")
     return EXIT_OK
@@ -209,7 +214,7 @@ def cmd_clone(args):
 def cmd_distro_list(args):
     rows = [{"id": p.id, "name": p.name, "editions": list(p.editions())} for p in list_providers()]
     if args.json:
-        OUT.say(json.dumps(rows, indent=2)); return EXIT_OK
+        OUT.emit_json(rows); return EXIT_OK
     for r in rows:
         OUT.say(f"{r['id']:<12} {r['name']:<16} editions={','.join(r['editions'])}")
     return EXIT_OK
@@ -280,10 +285,10 @@ def cmd_iso_refresh(args):
 
 
 def cmd_doctor(args):
-    rows, blocking = doctor_libvirt()
+    rows, blocking = doctor_libvirt(json_mode=args.json)
     if args.json:
-        OUT.say(json.dumps(rows, indent=2))
-    return 3 if blocking else EXIT_OK
+        OUT.emit_json(rows)
+    return EXIT_PREREQ if blocking else EXIT_OK
 
 
 def cmd_config(args):

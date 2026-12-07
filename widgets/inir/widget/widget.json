@@ -1,0 +1,12 @@
+{
+  "name": "VMTools Preflight",
+  "description": "Manually check an explicitly selected local VM template without using libvirt.",
+  "version": "1.0.0",
+  "icon": "fact_check",
+  "category": "tools",
+  "main": "PreflightWidget.qml",
+  "iris": { "main": "PreflightCard.qml", "slots": ["island.desktop"] },
+  "ii": { "main": "PreflightCard.qml", "slots": ["sidebar.left", "sidebar.right"] },
+  "waffle": { "main": "PreflightCard.qml" },
+  "defaultSize": { "width": 270, "height": 56 }
+}

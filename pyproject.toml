@@ -33,3 +33,7 @@ target-version = "py311"
 select = ["E4", "E7", "E9", "F", "I", "UP"]
 # The codebase deliberately joins short statements with semicolons.
 ignore = ["E702"]
+
+[tool.hatch.build.targets.wheel.shared-data]
+"widgets/inir/widget" = "share/vmtools/widgets/inir/vmtools-preflight"
+"widgets/quickshell" = "share/vmtools/widgets/quickshell"
